@@ -21,6 +21,7 @@ const filterEvents = document.getElementById("filter-events");
 const filterTools = document.getElementById("filter-tools");
 const filterWaits = document.getElementById("filter-waits");
 const filterSpawns = document.getElementById("filter-spawns");
+const filterApprovalReviewers = document.getElementById("filter-approval-reviewers");
 const queueProgressCard = document.getElementById("queue-progress-card");
 const queueProgress = document.getElementById("queue-progress");
 const queueRefreshButton = document.getElementById("queue-refresh");
@@ -530,7 +531,7 @@ function timelineChildRows(data) {
     emitted.add(child.id);
     ordered.push(child);
   }
-  return ordered;
+  return filterApprovalReviewers?.checked ? ordered : ordered.filter((child) => !isInternalApprovalReviewer(child));
 }
 
 function timelineSessionRows(data) {
@@ -2943,7 +2944,7 @@ document.addEventListener("pointerdown", (event) => {
 
 timelineTab?.addEventListener("click", () => setActiveView("timeline"));
 queuesTab?.addEventListener("click", () => setActiveView("queues"));
-for (const checkbox of [filterEvents, filterTools, filterWaits, filterSpawns]) {
+for (const checkbox of [filterEvents, filterTools, filterWaits, filterSpawns, filterApprovalReviewers]) {
   checkbox?.addEventListener("change", () => {
     if (!currentData) return;
     renderTimeline(currentData);
