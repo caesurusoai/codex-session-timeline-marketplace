@@ -1286,9 +1286,14 @@ function validDomain(start, end) {
 }
 
 function domainFromPoints(points) {
-  const filtered = points.filter(Number.isFinite);
-  if (!filtered.length) return null;
-  return validDomain(Math.min(...filtered), Math.max(...filtered));
+  let start = Infinity;
+  let end = -Infinity;
+  for (const point of points) {
+    if (!Number.isFinite(point)) continue;
+    start = Math.min(start, point);
+    end = Math.max(end, point);
+  }
+  return validDomain(start, end);
 }
 
 function domainFromSessions(sessions) {

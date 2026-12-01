@@ -8,6 +8,7 @@ const os = require("os");
 const path = require("path");
 const { execFileSync } = require("child_process");
 const { URL } = require("url");
+const { StringDecoder } = require("node:string_decoder");
 
 const PROJECT_ROOT = __dirname;
 const PUBLIC_DIR = path.join(PROJECT_ROOT, "public");
@@ -114,18 +115,44 @@ function sendText(res, status, body, type = "text/plain; charset=utf-8") {
   res.end(body);
 }
 
+function parseJsonlLine(line) {
+  try {
+    return JSON.parse(line);
+  } catch {
+    return null;
+  }
+}
+
 function parseJsonlText(text) {
-  return text
-    .split(/\n/)
-    .filter(Boolean)
-    .map((line) => {
-      try {
-        return JSON.parse(line);
-      } catch {
-        return null;
+  return text.split(/\n/).filter(Boolean).map(parseJsonlLine).filter(Boolean);
+}
+
+function* streamJsonlRows(filePath) {
+  if (!fs.existsSync(filePath)) return;
+
+  const chunk = Buffer.alloc(1024 * 1024);
+  const decoder = new StringDecoder("utf8");
+  const fd = fs.openSync(filePath, "r");
+  let remainder = "";
+  try {
+    const fileSize = fs.fstatSync(fd).size;
+    let offset = 0;
+    while (offset < fileSize) {
+      const bytesRead = fs.readSync(fd, chunk, 0, Math.min(chunk.length, fileSize - offset), offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+      const lines = (remainder + decoder.write(chunk.subarray(0, bytesRead))).split("\n");
+      remainder = lines.pop();
+      for (const line of lines) {
+        const row = parseJsonlLine(line);
+        if (row) yield row;
       }
-    })
-    .filter(Boolean);
+    }
+    const row = parseJsonlLine(remainder + decoder.end());
+    if (row) yield row;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function readJsonl(filePath) {
@@ -2004,16 +2031,6 @@ function unresolvedCallBoundaryLabel(row) {
   return "";
 }
 
-function nextUnresolvedCallBoundary(rows, afterMs) {
-  for (const row of rows || []) {
-    const ts = toMs(row.timestamp);
-    if (!Number.isFinite(ts) || ts <= afterMs) continue;
-    const label = unresolvedCallBoundaryLabel(row);
-    if (label) return { ts, label };
-  }
-  return null;
-}
-
 function parseSessionRows(rows, filePath, indexEntry) {
   const toolCalls = new Map();
   const terminalSessions = new Map();
@@ -2025,12 +2042,17 @@ function parseSessionRows(rows, filePath, indexEntry) {
   const launcherHints = new Map();
   const namespaces = new Set();
   const eventCounts = {};
+  const boundaries = [];
+  let eventCount = 0;
   let meta = {};
   let start = null;
   let end = null;
 
   for (const row of rows) {
+    eventCount += 1;
     const ts = toMs(row.timestamp);
+    const boundaryLabel = unresolvedCallBoundaryLabel(row);
+    if (Number.isFinite(ts) && boundaryLabel) boundaries.push({ ts, label: boundaryLabel });
     if (ts) {
       start = start == null ? ts : Math.min(start, ts);
       end = end == null ? ts : Math.max(end, ts);
@@ -2202,7 +2224,7 @@ function parseSessionRows(rows, filePath, indexEntry) {
   for (const call of toolCalls.values()) {
     if (!Number.isFinite(call.start) || call.start > activeEnd) continue;
     const displayCall = semanticToolCall(call, terminalSessions);
-    const boundary = nextUnresolvedCallBoundary(rows, call.start);
+    const boundary = boundaries.find((candidate) => candidate.ts > call.start);
     const endMs = boundary?.ts || activeEnd;
     collectLauncherHintsFromCall(displayCall, launcherHints, endMs);
     const type = toolSpanType(displayCall.name, null);
@@ -2254,7 +2276,7 @@ function parseSessionRows(rows, filePath, indexEntry) {
       quietMs,
       busyMs,
       spanCount: spans.length,
-      eventCount: rows.length,
+      eventCount,
     },
     eventCounts,
     spans,
@@ -2269,7 +2291,7 @@ function parseSessionRows(rows, filePath, indexEntry) {
 }
 
 function parseSessionFile(filePath, indexEntry) {
-  return parseSessionRows(readJsonl(filePath), filePath, indexEntry);
+  return parseSessionRows(streamJsonlRows(filePath), filePath, indexEntry);
 }
 
 function collectNamespaces(value, result = new Set()) {
@@ -3287,10 +3309,14 @@ function domainFor(parent, children, queue, appThreads = [], queueWorkers = []) 
     if (track.start) points.push(track.start);
     if (track.end) points.push(track.end);
   }
-  const filtered = points.filter(Number.isFinite);
-  if (!filtered.length) return { start: Date.now(), end: Date.now() + 1 };
-  const start = Math.min(...filtered);
-  const end = Math.max(...filtered);
+  let start = Infinity;
+  let end = -Infinity;
+  for (const point of points) {
+    if (!Number.isFinite(point)) continue;
+    start = Math.min(start, point);
+    end = Math.max(end, point);
+  }
+  if (!Number.isFinite(start)) return { start: Date.now(), end: Date.now() + 1 };
   return { start, end: end <= start ? start + 1 : end };
 }
 
