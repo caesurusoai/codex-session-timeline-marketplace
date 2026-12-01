@@ -21,7 +21,7 @@ When resolving paths from this skill file, the app directory is:
 ../../scripts/timeline-app
 ```
 
-It is a dependency-free Node app. It uses Node's standard library plus the local `sqlite3` CLI.
+It uses Node's standard library and the local `sqlite3` CLI. The local `zstd` CLI opens compressed session transcripts.
 
 ## Start Or Reuse The Server
 

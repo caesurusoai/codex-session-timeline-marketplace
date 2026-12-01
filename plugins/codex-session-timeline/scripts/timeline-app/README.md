@@ -22,7 +22,7 @@ Then open:
 http://127.0.0.1:8787/?session=019e994f-92eb-7e11-862f-3c2b76a74757
 ```
 
-No npm dependencies are required. The server uses Node's standard library and the local `sqlite3` CLI.
+The server uses Node's standard library and the local `sqlite3` CLI. Install `zstd` to open compressed local rollouts. The viewer uses Codex's state database to locate compressed child transcripts. For large groups of compressed transcripts, the lane labels open the individual timelines.
 
 For a session that lives on a configured SSH remote, add `remote=<alias>`:
 

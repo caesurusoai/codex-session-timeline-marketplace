@@ -33,6 +33,7 @@ const MAX_SPAN_DETAIL_CHARS = Number(process.env.MAX_SPAN_DETAIL_CHARS || 12000)
 const REMOTE_SESSION_MAX_BUFFER = Number(process.env.REMOTE_SESSION_MAX_BUFFER_MB || 512) * 1024 * 1024;
 const REMOTE_CACHE_DIR = path.join(os.homedir(), ".cache", "codex-session-timeline", "remote");
 const SQLITE_COPY_DIR = path.join(os.tmpdir(), "codex-session-timeline-sqlite");
+const COMPRESSED_CHILD_PRELOAD_BYTES = 64 * 1024 * 1024;
 const MAX_RUNNING_DIAGNOSTIC_ITEMS = Number(process.env.MAX_RUNNING_DIAGNOSTIC_ITEMS || 8);
 const MAX_LAUNCHER_EVENT_ROWS = Number(process.env.MAX_LAUNCHER_EVENT_ROWS || 5000);
 const MAX_LAUNCHER_WORKER_FILES = Number(process.env.MAX_LAUNCHER_WORKER_FILES || 500);
@@ -236,7 +237,7 @@ function findRemoteChildSessionFiles(host, parentId, spawnedIds) {
   return [...filesById.entries()].map(([id, filePath]) => ({ id, filePath }));
 }
 
-function walkJsonl(rootDir, visitor) {
+function walkJsonl(rootDir, visitor, { compressed = false } = {}) {
   if (!fs.existsSync(rootDir)) return;
   const stack = [rootDir];
   while (stack.length) {
@@ -251,7 +252,9 @@ function walkJsonl(rootDir, visitor) {
       const fullPath = path.join(current, entry.name);
       if (entry.isDirectory()) {
         stack.push(fullPath);
-      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+      } else if (
+        entry.isFile() && (entry.name.endsWith(".jsonl") || (compressed && entry.name.endsWith(".jsonl.zst")))
+      ) {
         visitor(fullPath);
       }
     }
@@ -276,10 +279,10 @@ function resolveSessionFile(sessionId, codexHome = CODEX_HOME) {
   for (const root of roots) {
     walkJsonl(root, (filePath) => {
       if (path.basename(filePath).includes(sessionId)) matches.push(filePath);
-    });
+    }, { compressed: true });
   }
-  matches.sort();
-  return matches[matches.length - 1] || null;
+  matches.sort().reverse();
+  return matches.find((filePath) => filePath.endsWith(".jsonl")) || matches[0] || null;
 }
 
 function findChildSessionFiles(parentId, spawnedIds, codexHome = CODEX_HOME) {
@@ -314,11 +317,11 @@ function findChildSessionFiles(parentId, spawnedIds, codexHome = CODEX_HOME) {
 }
 
 function sessionIdFromFilePath(filePath) {
-  const match = path.basename(filePath).match(/([0-9a-f]{8}-[0-9a-f-]{27,})\.jsonl$/i);
+  const match = path.basename(filePath).match(/([0-9a-f]{8}-[0-9a-f-]{27,})\.jsonl(?:\.zst)?$/i);
   return match ? match[1] : "";
 }
 
-function indexLocalSessionFiles(codexHome = CODEX_HOME) {
+function indexLocalSessionFiles(codexHome, parentId) {
   const roots = [
     path.join(codexHome, "sessions"),
     path.join(codexHome, "archived_sessions"),
@@ -329,22 +332,71 @@ function indexLocalSessionFiles(codexHome = CODEX_HOME) {
   for (const root of roots) {
     walkJsonl(root, (filePath) => {
       const id = sessionIdFromFilePath(filePath);
-      if (id) byId.set(id, filePath);
+      const compressed = filePath.endsWith(".zst");
+      const existing = byId.get(id);
+      if (id && (!existing || !compressed || existing.endsWith(".zst"))) byId.set(id, filePath);
+      if (compressed) return;
 
       try {
         const first = readFirstLine(filePath);
         const row = JSON.parse(first);
-        const parentId = row?.payload?.parent_thread_id || "";
+        const source = row?.payload?.source;
+        const parentId = row?.payload?.parent_thread_id ||
+          source?.subagent?.thread_spawn?.parent_thread_id || "";
         if (!parentId) return;
         if (!byParent.has(parentId)) byParent.set(parentId, new Map());
         byParent.get(parentId).set(id || filePath, filePath);
       } catch {
         // Ignore unreadable or non-standard rollout files.
       }
-    });
+    }, { compressed: true });
   }
 
-  return { byId, byParent };
+  const compressedChildren = new Map();
+  let compressedBytes = 0;
+  for (const edge of indexedChildThreads(codexHome, parentId)) {
+    const filePath = byId.get(edge.child_thread_id);
+    if (!filePath) continue;
+    if (!byParent.has(edge.parent_thread_id)) byParent.set(edge.parent_thread_id, new Map());
+    byParent.get(edge.parent_thread_id).set(edge.child_thread_id, filePath);
+    if (filePath.endsWith(".zst")) {
+      const size = fs.statSync(filePath, { throwIfNoEntry: false })?.size || 0;
+      compressedBytes += size;
+      compressedChildren.set(edge.child_thread_id, edge);
+    }
+  }
+
+  const deferredChildren = compressedBytes > COMPRESSED_CHILD_PRELOAD_BYTES ? compressedChildren : new Map();
+  return { byId, byParent, deferredChildren };
+}
+
+function indexedChildThreads(codexHome, parentId) {
+  const sql = `
+    WITH RECURSIVE descendants(parent_thread_id, child_thread_id) AS (
+      SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges
+        WHERE parent_thread_id = '${sqlEscape(parentId)}'
+      UNION
+      SELECT edge.parent_thread_id, edge.child_thread_id
+        FROM thread_spawn_edges AS edge
+        JOIN descendants ON edge.parent_thread_id = descendants.child_thread_id
+    )
+    SELECT descendants.*, threads.agent_path, threads.agent_nickname,
+           threads.thread_source, threads.source, threads.created_at
+      FROM descendants
+      LEFT JOIN threads ON threads.id = descendants.child_thread_id
+  `;
+  for (const filePath of [
+    path.join(codexHome, "sqlite", "state_5.sqlite"),
+    path.join(codexHome, "state_5.sqlite"),
+  ]) {
+    try {
+      const rows = sqliteJson(filePath, sql, { readOnly: true });
+      if (rows.length) return rows;
+    } catch {
+      // Rollout metadata still works when the optional state index is unavailable.
+    }
+  }
+  return [];
 }
 
 function childRefsFromIndex(index, parentId, spawnedIds = []) {
@@ -2073,6 +2125,7 @@ function parseSessionRows(rows, filePath, indexEntry) {
         cliVersion: payload.cli_version || "",
         agentNickname: payload.agent_nickname || "",
         agentRole: payload.agent_role || "",
+        agentPath: payload.agent_path || payload.source?.subagent?.thread_spawn?.agent_path || "",
         modelProvider: payload.model_provider || "",
         model: payload.model || "",
       };
@@ -2162,6 +2215,15 @@ function parseSessionRows(rows, filePath, indexEntry) {
           spawned.push({
             id: parsed.agent_id,
             nickname: parsed.nickname || "",
+            start: call.start,
+            end: ts,
+            status: "spawned",
+          });
+        } else if (typeof parsed?.task_name === "string" && parsed.task_name.startsWith("/root/")) {
+          spawned.push({
+            id: parsed.task_name,
+            taskPath: parsed.task_name,
+            nickname: path.posix.basename(parsed.task_name),
             start: call.start,
             end: ts,
             status: "spawned",
@@ -2291,7 +2353,36 @@ function parseSessionRows(rows, filePath, indexEntry) {
 }
 
 function parseSessionFile(filePath, indexEntry) {
-  return parseSessionRows(streamJsonlRows(filePath), filePath, indexEntry);
+  if (!filePath.endsWith(".zst")) {
+    return parseSessionRows(streamJsonlRows(filePath), filePath, indexEntry);
+  }
+
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "codex-session-timeline-rollout-"));
+  const unpacked = path.join(directory, "rollout.jsonl");
+  try {
+    const output = fs.openSync(unpacked, "wx", 0o600);
+    try {
+      execFileSync("zstd", ["-dc", "--", filePath], { stdio: ["ignore", output, "pipe"] });
+    } catch (error) {
+      if (error.code === "ENOENT") throw new Error("zstd is required to read compressed session transcripts.");
+      throw error;
+    } finally {
+      fs.closeSync(output);
+    }
+    return parseSessionRows(streamJsonlRows(unpacked), filePath, indexEntry);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+function parseLocalChildSession(filePath, indexEntry, warnings) {
+  try {
+    return parseSessionFile(filePath, indexEntry);
+  } catch (error) {
+    if (!filePath.endsWith(".zst")) throw error;
+    warnings.push(`Unable to read compressed session ${sessionIdFromFilePath(filePath)}: ${error.message}`);
+    return null;
+  }
 }
 
 function collectNamespaces(value, result = new Set()) {
@@ -2351,16 +2442,18 @@ function sqlEscape(value) {
   return String(value).replace(/'/g, "''");
 }
 
-function sqliteJson(dbPath, sql) {
+function sqliteJson(dbPath, sql, { readOnly = false } = {}) {
   if (!fs.existsSync(dbPath)) return [];
+  const mode = readOnly ? ["-readonly", "-cmd", ".timeout 5000"] : [];
   const runSqlite = (queryPath) => {
-    const out = execFileSync("sqlite3", ["-json", queryPath, sql], {
+    const out = execFileSync("sqlite3", [...mode, "-json", queryPath, sql], {
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
       stdio: ["ignore", "pipe", "pipe"],
     }).trim();
     return out ? JSON.parse(out) : [];
   };
+  if (readOnly) return runSqlite(dbPath);
   try {
     return runSqlite(dbPath);
   } catch (err) {
@@ -3676,6 +3769,21 @@ function completeSessionPayload({ codexHome, source, parent, children, queue }) 
   }
   const domain = domainFor(parent, children, queue, appThreads, queueWorkers);
   const warnings = [...(queue.warnings || [])];
+  const deferredCount = children.filter((child) => child.transcriptDeferred).length;
+  if (deferredCount) {
+    warnings.push(`Open ${deferredCount} compressed child transcripts from their timeline lane labels.`);
+  }
+  const childByTaskPath = new Map(
+    children
+      .filter((child) => child.parentSessionId === parent.id && child.meta?.agentPath)
+      .map((child) => [child.meta.agentPath, child]),
+  );
+  for (const spawn of parent.spawned) {
+    const child = childByTaskPath.get(spawn.taskPath);
+    if (!child) continue;
+    spawn.id = child.id;
+    spawn.nickname = child.meta.agentNickname || spawn.nickname;
+  }
   const spawnedIds = new Set(parent.spawned.filter((s) => s.status === "spawned").map((s) => s.id));
   const parsedChildIds = new Set(children.map((c) => c.id));
   for (const id of spawnedIds) {
@@ -3737,8 +3845,34 @@ function setChildRelationship(child, parent, depth) {
   return child;
 }
 
+function deferredChildSession(filePath, metadata, indexEntry) {
+  const start = appTimestampMs(metadata.created_at);
+  return {
+    id: metadata.child_thread_id,
+    title: indexEntry?.thread_name || indexEntry?.title || "",
+    filePath,
+    transcriptDeferred: true,
+    meta: {
+      parentThreadId: metadata.parent_thread_id,
+      agentPath: metadata.agent_path || "",
+      agentNickname: metadata.agent_nickname || path.posix.basename(metadata.agent_path || ""),
+      threadSource: metadata.thread_source || "",
+      source: safeParseJson(metadata.source, metadata.source || ""),
+    },
+    start,
+    end: start,
+    elapsedMs: 0,
+    metrics: { waitMs: 0, toolMs: 0, quietMs: 0, busyMs: 0, spanCount: 0, eventCount: 0 },
+    spans: [],
+    markers: [],
+    spawned: [],
+    namespaces: [],
+  };
+}
+
 function collectLocalDescendantSessions(root, index, sessionIndex) {
   const descendants = [];
+  const warnings = [];
   const seen = new Set([root.id]);
   const queue = [{ session: root, depth: 0 }];
 
@@ -3752,7 +3886,11 @@ function collectLocalDescendantSessions(root, index, sessionIndex) {
 
     for (const ref of refs) {
       if (seen.has(ref.id)) continue;
-      const parsed = parseSessionFile(ref.filePath, sessionIndex.get(ref.id));
+      const indexEntry = sessionIndex.get(ref.id);
+      const deferred = index.deferredChildren.get(ref.id);
+      const parsed = deferred
+        ? deferredChildSession(ref.filePath, deferred, indexEntry)
+        : parseLocalChildSession(ref.filePath, indexEntry, warnings);
       if (!isParsedChildSession(session.id, parsed)) continue;
       seen.add(parsed.id);
       setChildRelationship(parsed, session, depth + 1);
@@ -3761,7 +3899,8 @@ function collectLocalDescendantSessions(root, index, sessionIndex) {
     }
   }
 
-  return descendants.sort((a, b) => clampNumber(a.start) - clampNumber(b.start));
+  descendants.sort((a, b) => clampNumber(a.start) - clampNumber(b.start));
+  return { sessions: descendants, warnings };
 }
 
 function collectRemoteDescendantSessions(root, host, sessionIndex, rootFileRefs) {
@@ -3808,21 +3947,23 @@ function buildLocalSessionPayload(sessionId, codexHome = CODEX_HOME) {
   }
 
   const parent = parseSessionFile(sessionFile, index.get(sessionId));
-  const fileIndex = indexLocalSessionFiles(codexHome);
-  const children = collectLocalDescendantSessions(parent, fileIndex, index);
+  const fileIndex = indexLocalSessionFiles(codexHome, parent.id);
+  const { sessions: children, warnings } = collectLocalDescendantSessions(parent, fileIndex, index);
 
   const queue = loadQueueData(
     sessionId,
     namespaceHintsFor(parent, children, parent.appThreads || []),
     parent.appThreads || [],
   );
-  return completeSessionPayload({
+  const payload = completeSessionPayload({
     codexHome,
     source: { type: "local", codexHome },
     parent,
     children,
     queue,
   });
+  payload.warnings.push(...warnings);
+  return payload;
 }
 
 function buildRemoteSessionPayload(sessionId, remoteName, host) {

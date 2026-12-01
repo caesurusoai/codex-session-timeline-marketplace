@@ -891,7 +891,7 @@ function render(data) {
   summaryEl.innerHTML = [
     metric("Total span", fmtDuration(totalElapsed), session.meta.cwd || session.filePath),
     metric("Parent wait", fmtDuration(session.metrics.waitMs), `${pct(session.metrics.waitMs, session.elapsedMs)} of parent session`),
-    metric("All explicit wait", fmtDuration(allWaitMs), "queue_wait_for_event and wait-like tools"),
+    metric("All explicit wait", fmtDuration(allWaitMs), "Wait-like tools in loaded transcripts"),
     currentActivity,
     metric(
       "Child activity",
@@ -1934,6 +1934,7 @@ function renderTimeline(data) {
     `;
   }).join("");
 
+  const codexHome = currentCodexHome();
   const laneEls = lanes
     .map((lane, index) => {
       const y = top + axisH + index * laneH;
@@ -1950,8 +1951,17 @@ function renderTimeline(data) {
           session: lane.session,
         });
       }
+      const labelX = 10 + Math.max(0, Number(lane.depth || 0) - 1) * 16;
+      let labelText = laneLabelText(label, laneId, y + 19, labelClass, lane.label, labelX);
+      if (lane.session?.transcriptDeferred) {
+        const params = new URLSearchParams({ session: lane.session.id });
+        if (codexHome) params.set("codex_home", codexHome);
+        const linkLabel = `Open transcript for ${lane.label}`;
+        const text = laneLabelText(label, "", y + 19, labelClass, linkLabel, labelX);
+        labelText = `<a class="lane-clickable" href="?${esc(params)}" target="_blank" rel="noopener" aria-label="${esc(linkLabel)}">${text}</a>`;
+      }
       let content = `
-        ${laneLabelText(label, laneId, y + 19, labelClass, lane.label, 10 + Math.max(0, Number(lane.depth || 0) - 1) * 16)}
+        ${labelText}
         <line class="lane-line" x1="${left}" y1="${y + 14}" x2="${width - right}" y2="${y + 14}" />
       `;
 
